@@ -8,3 +8,22 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Secrets — never commit API keys
+.env
+.env.*
+!.env.example
+
+# Local caches (regenerable; judge cache is keyed on prompt hash)
+data/cache/
+*.sqlite
+*.sqlite3
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+.claude/settings.local.json
