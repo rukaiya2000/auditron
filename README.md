@@ -124,35 +124,85 @@ uv run python fetch_data.py      # fetch-only: writes data/raw/, never touches d
 
 ---
 
-## Grading methods (planned)
+## Grading methods
 
 Three independent graders, run over the same model outputs:
 
-1. **Exact match** — triple-level precision/recall/F1 after canonicalization
-   (lowercase, strip units, normalize period format). Strict baseline.
-2. **LLM judge (Claude Haiku)** — rubric scoring: completeness, accuracy, and
-   faithfulness (hallucination penalty), each 1–5, with chain-of-thought.
-3. **Pairwise comparison** — top 2 models by rubric score, side-by-side, with
-   randomized position to detect position bias (1 pair × 20 = 20 comparisons).
+1. **Exact match** (`graders/exact_match.py`) — triple-level precision/recall/F1 after
+   canonicalization (lowercase, strip `$`/commas, parens→negative, normalize `FY<year>`).
+   Strict, formatting-sensitive baseline.
+2. **LLM judge** (`graders/llm_judge.py`) — rubric scoring: completeness, accuracy,
+   faithfulness, each 1–5. Instructed to forgive formatting and judge substance. Verdicts
+   cached in SQLite (`data/cache/judge_cache.sqlite`) keyed on `(judge_model, prompt_hash)`.
+3. **Pairwise comparison** (`graders/pairwise.py`) — top 2 models head-to-head over the 20
+   excerpts, slot order randomized to control position bias.
 
-**Models under test:** Claude Sonnet, GPT-4o/5, Gemini 2.5 Pro, gpt-oss-120b
-(via Navigator). Same prompt template, temperature 0.
+**Models under test:** open-weight models served by the UF Navigator LiteLLM proxy
+(OpenAI-compatible), called with the `openai` SDK — `gpt-oss-120b`, `llama-3.1-70b-instruct`,
+`gemma-3-27b-it`, `mistral-small-3.1`, and others. Same extraction prompt, temperature 0.
+The original PRD's frontier models (Claude / GPT-4o / Gemini) are not served by the proxy;
+`models/claude.py` is a working Anthropic-SDK wrapper kept for a direct Anthropic key.
 
-**Caching:** Anthropic prompt caching on the static prefix for Claude calls;
-local SQLite cache for judge calls keyed on `(judge_model, prompt_hash)`. Test-model
-responses are deliberately *not* cached, to keep cost and non-determinism visible.
+**Judge model:** `nemotron-3-super-120b-a12b` or `llama-3.1-70b-instruct` (the PRD's Claude
+Haiku isn't on the proxy). For pairwise, use a judge that is *neither* candidate, to avoid
+self-preference bias.
+
+**Caching:** local SQLite cache for judge/pairwise calls keyed on `(judge_model,
+prompt_hash)`; `models/claude.py` additionally uses Anthropic prompt caching on its static
+prefix. Test-model extraction responses are deliberately *not* cached.
 
 ---
 
-## Roadmap
+## Running the eval
+
+```bash
+uv sync                                        # install dependencies
+
+uv run python build_dataset.py                 # 1. (re)build the gold dataset
+
+uv run python harness.py \                     # 2. run a model over all 20 examples
+    --model gpt-oss-120b \                      #    'claude' or any Navigator model id
+    --judge nemotron-3-super-120b-a12b          #    also run the rubric judge
+#   --limit N   runs only the first N examples (cheap smoke test)
+
+uv run python -m graders.pairwise \            # 3. pairwise on the top 2 (neutral judge)
+    --a gpt-oss-120b --b llama-3.1-70b-instruct \
+    --judge nemotron-3-super-120b-a12b
+
+uv run jupyter lab analyze.ipynb               # 4. disagreement analysis
+```
+
+Per-example predictions + scores land in `results/raw/<model>.jsonl`; aggregates in
+`results/scores/<model>.json`. The Navigator API key is read from `.env` (`OPENAI_API_KEY`).
+
+### Results (20 examples, judge `nemotron-3-super-120b-a12b`)
+
+| Model | Exact-match micro F1 | Judge overall (1–5) |
+|---|---|---|
+| mistral-small-3.1 | 0.581 | 4.87 |
+| gpt-oss-120b | 0.047 | 4.90 |
+| llama-3.1-70b-instruct | 0.064 | 4.90 |
+| gemma-3-27b-it | 0.049 | 4.67 |
+
+The two graders produce **opposite leaderboards** — exact match (formatting-sensitive)
+crowns `mistral`, the judge (formatting-forgiving) crowns `gpt-oss`/`llama`. That
+disagreement is the eval's whole point; `analyze.ipynb` quantifies it.
+
+---
+
+## Status
 
 - [x] Curate + hand-label 20 examples (`data/dataset.jsonl`)
-- [ ] `harness.py` — load dataset, call models, run graders (~200 LOC, no framework)
-- [ ] `graders/` — `exact_match.py`, `llm_judge.py`, `pairwise.py`
-- [ ] `models/` — thin per-provider wrappers (`claude.py`, `openai_model.py`, `gemini.py`, `navigator.py`)
-- [ ] `prompts/` — `extraction.txt`, `judge_rubric.txt`
-- [ ] `results/` — raw outputs + scores per model per grader
-- [ ] `analyze.ipynb` — disagreement analysis, position-bias check, variance check, confidence intervals
+- [x] `harness.py` — load dataset, call models, run graders
+- [x] `graders/` — `exact_match.py`, `llm_judge.py`, `pairwise.py`
+- [x] `models/` — `navigator.py` (OpenAI-compatible proxy), `claude.py` (Anthropic SDK, dormant)
+- [x] `prompts/` — `extraction.txt`, `judge_rubric.txt`, `pairwise_rubric.txt`
+- [x] `results/` — raw outputs + scores per model
+- [x] `analyze.ipynb` — disagreement analysis
+
+**Deviations from the original PRD:** the Navigator proxy serves open-weight models only
+(no Claude / GPT-4o / Gemini), so this is an open-model comparison; the judge is an open
+model (`nemotron` / `llama`) rather than Claude Haiku.
 - [ ] Writeup: which model wins, which grader to trust, construct-validity issues found
 
 ---
