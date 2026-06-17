@@ -704,16 +704,81 @@ def pad_excerpt(excerpt, company, seed):
     return "\n\n".join(chosen) + "\n\n" + excerpt
 
 
-def main():
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    lines = []
+# ─────────────────────────────────────────────────────────────────────────────
+# Validation — the dataset is the eval's measurement instrument, so we refuse to
+# write one that violates the PRD's invariants.
+# ─────────────────────────────────────────────────────────────────────────────
+import re
+from collections import Counter
+
+# PRD spec
+TARGET_DIFFICULTY = {"easy": 8, "medium": 8, "hard": 4}
+WORD_FLOOR, WORD_CEILING = 200, 800
+
+
+def value_numbers(value):
+    """Core numeric tokens from a value string that must appear in the excerpt."""
+    return re.findall(r"\(?\d[\d,]*\.?\d*\)?", value)
+
+
+def validate(records):
+    """Return a list of human-readable problems (empty list == valid)."""
+    problems = []
+
+    # Distribution and per-company balance
+    diff = Counter(r["difficulty"] for r in records)
+    if dict(diff) != TARGET_DIFFICULTY:
+        problems.append(f"difficulty {dict(diff)} != target {TARGET_DIFFICULTY}")
+    for company, n in Counter(r["company"] for r in records).items():
+        if n != 4:
+            problems.append(f"{company}: {n} examples (expected 4)")
+
+    seen_excerpts = {}
+    for r in records:
+        eid, exc, refs = r["id"], r["excerpt"], r["reference"]
+
+        # Word count within PRD bounds
+        wc = word_count(exc)
+        if not (WORD_FLOOR <= wc <= WORD_CEILING):
+            problems.append(f"{eid}: {wc} words outside [{WORD_FLOOR}, {WORD_CEILING}]")
+
+        # Non-empty references
+        if not refs:
+            problems.append(f"{eid}: no reference triples")
+
+        # No duplicate triples within an example
+        keys = [(t["metric"], t["value"], t["period"]) for t in refs]
+        for k, c in Counter(keys).items():
+            if c > 1:
+                problems.append(f"{eid}: duplicate triple {k} x{c}")
+
+        # Faithfulness: every gold value must appear verbatim in the excerpt
+        for t in refs:
+            for num in value_numbers(t["value"]):
+                if num not in exc and num.strip("()") not in exc:
+                    problems.append(
+                        f"{eid}: value {t['value']!r} ({t['metric']!r}) not found in excerpt"
+                    )
+                    break
+
+        # Duplicate excerpts across examples
+        if exc in seen_excerpts:
+            problems.append(f"{eid}: excerpt duplicates {seen_excerpts[exc]}")
+        else:
+            seen_excerpts[exc] = eid
+
+    return problems
+
+
+def build_records():
+    """Assemble the final dataset records (padding each excerpt exactly once)."""
+    records = []
     per_company_idx = {}
     for i, ex in enumerate(EXAMPLES, start=1):
         seed = per_company_idx.get(ex["company"], 0)
         per_company_idx[ex["company"]] = seed + 1
         excerpt = pad_excerpt(ex["excerpt"], ex["company"], seed)
-        wc = word_count(excerpt)
-        rec = {
+        records.append({
             "id": f"ex{i:03d}",
             "company": ex["company"],
             "industry": ex["industry"],
@@ -721,27 +786,35 @@ def main():
             "difficulty": ex["difficulty"],
             "excerpt": excerpt,
             "reference": ex["reference"],
-            "notes": f"{wc} words; {len(ex['reference'])} reference triples. {ex['_note']}",
-        }
-        lines.append(json.dumps(rec, ensure_ascii=False))
+            "notes": f"{word_count(excerpt)} words; {len(ex['reference'])} reference triples. {ex['_note']}",
+        })
+    return records
 
-    OUT.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    # summary
-    from collections import Counter
-    diff = Counter(e["difficulty"] for e in EXAMPLES)
-    comp = Counter(e["company"] for e in EXAMPLES)
-    print(f"Wrote {len(EXAMPLES)} examples to {OUT}")
-    print(f"Difficulty: {dict(diff)}")
-    print(f"Per company: {dict(comp)}")
-    wcs = []
-    seen = {}
-    for e in EXAMPLES:
-        s = seen.get(e["company"], 0)
-        seen[e["company"]] = s + 1
-        wcs.append(word_count(pad_excerpt(e["excerpt"], e["company"], s)))
-    print(f"Word counts: min={min(wcs)}, max={max(wcs)}, mean={sum(wcs)//len(wcs)}")
-    print(f"Total reference triples: {sum(len(e['reference']) for e in EXAMPLES)}")
+def main():
+    records = build_records()
+
+    problems = validate(records)
+    if problems:
+        print(f"VALIDATION FAILED ({len(problems)} problems) — dataset NOT written:")
+        for p in problems:
+            print(f"  - {p}")
+        raise SystemExit(1)
+
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
+        encoding="utf-8",
+    )
+
+    # summary (derived from the records we actually wrote)
+    wcs = [word_count(r["excerpt"]) for r in records]
+    print(f"Wrote {len(records)} examples to {OUT}")
+    print(f"Difficulty: {dict(Counter(r['difficulty'] for r in records))}")
+    print(f"Per company: {dict(Counter(r['company'] for r in records))}")
+    print(f"Word counts: min={min(wcs)}, max={max(wcs)}, mean={sum(wcs) // len(wcs)}")
+    print(f"Total reference triples: {sum(len(r['reference']) for r in records)}")
+    print("Validation: OK")
 
 
 if __name__ == "__main__":
