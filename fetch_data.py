@@ -142,10 +142,16 @@ def find_section_bounds(lines: list[str]) -> tuple[int, int]:
 # Main pipeline — fetch raw prose only
 # ---------------------------------------------------------------------------
 
-def main():
+def main(limit=None, only=None):
     RAW_DIR.mkdir(parents=True, exist_ok=True)
 
-    for slug, cik, industry in COMPANIES:
+    companies = COMPANIES
+    if only:
+        companies = [c for c in companies if c[0] == only]
+    if limit:
+        companies = companies[:limit]
+
+    for slug, cik, industry in companies:
         print(f"\n{'=' * 55}")
         print(f"{slug.upper()} ({industry})")
         print("=" * 55)
@@ -182,4 +188,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+
+    slugs = [c[0] for c in COMPANIES]
+    ap = argparse.ArgumentParser(description="Fetch raw 10-K prose into data/raw/.")
+    ap.add_argument("--limit", type=int, default=None,
+                    help="fetch only the first N companies (e.g. --limit 1 for just Apple)")
+    ap.add_argument("--only", choices=slugs, default=None,
+                    help="fetch only this one company by slug")
+    args = ap.parse_args()
+    main(limit=args.limit, only=args.only)
