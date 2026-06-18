@@ -14,9 +14,9 @@ The deeper goal is to internalize the **construct-validity problem**: the gap be
 what an eval *measures* and what you actually *care about* (a wrong number is worse
 than no number, and models hallucinate plausible figures).
 
-> Status: **dataset complete and verified.** Harness, graders, model wrappers, and
-> results are not yet built (see [Roadmap](#roadmap)). This README documents the
-> dataset and the intended pipeline; it will be updated with findings after the first run.
+> Status: **complete.** Dataset, harness, three graders, model wrappers, a full
+> 4-model run, pairwise comparison, a run-to-run variance check, and the
+> disagreement analysis (`analyze.ipynb`) are all built. Findings are below.
 
 ---
 
@@ -83,6 +83,11 @@ auditron/
 ├── pyproject.toml / uv.lock      # deps: requests, beautifulsoup4
 ├── build_dataset.py              # source of truth → regenerates data/dataset.jsonl
 ├── fetch_data.py                 # EDGAR fetcher → data/raw/ only (fetch-only)
+├── harness.py                    # run a model over the dataset + grade it
+├── variance_check.py             # run the dataset twice → measure run-to-run noise
+├── analyze.ipynb                 # disagreement analysis
+├── graders/  models/  prompts/   # see "Grading methods"
+├── results/                      # raw outputs, scores, pairwise, variance
 └── data/
     ├── dataset.jsonl             # 20 labeled examples  ✅
     ├── raw/                      # source 10-K excerpts, one .txt per company (audit trail)
@@ -169,7 +174,10 @@ uv run python -m graders.pairwise \            # 3. pairwise on the top 2 (neutr
     --a gpt-oss-120b --b llama-3.1-70b-instruct \
     --judge nemotron-3-super-120b-a12b
 
-uv run jupyter lab analyze.ipynb               # 4. disagreement analysis
+uv run python variance_check.py \              # 4. run the dataset twice, measure noise
+    --model gpt-oss-120b --runs 2              #    writes results/variance/<model>.json
+
+uv run jupyter lab analyze.ipynb               # 5. disagreement analysis
 ```
 
 Per-example predictions + scores land in `results/raw/<model>.jsonl`; aggregates in
@@ -188,6 +196,49 @@ The two graders produce **opposite leaderboards** — exact match (formatting-se
 crowns `mistral`, the judge (formatting-forgiving) crowns `gpt-oss`/`llama`. That
 disagreement is the eval's whole point; `analyze.ipynb` quantifies it.
 
+### Reproducibility — run-to-run variance
+
+`variance_check.py` runs the dataset twice (uncached, temperature 0) and measures how
+much the output drifts. Served LLMs are **not deterministic even at temperature 0**
+(batching, GPU floating-point order, MoE routing):
+
+| Model | Examples with identical triple set | Mean self-Jaccard (min) | Micro-F1 spread across runs |
+|---|---|---|---|
+| gemma-3-27b-it | 100% | 1.000 (1.000) | 0.000 |
+| llama-3.1-70b-instruct | 90% | 0.927 (0.238) | 0.000 |
+| mistral-small-3.1 | 85% | 0.943 (0.333) | 0.001 |
+| gpt-oss-120b | 55% | 0.799 (0.105) | 0.002 |
+
+Two takeaways: (1) at the **triple level** determinism varies widely by model —
+`gemma` is bit-identical across runs, while `gpt-oss` changes its extraction on ~45% of
+examples and on its worst example the two runs overlap only 10%. (2) at the **aggregate
+level** that churn washes out: micro-F1 moves by ≤0.002 for every model. So the
+exact-match gap (`mistral` 0.581 vs the rest ~0.05) is ~250× the noise floor and is real,
+but the judge's `gpt-oss`/`llama` tie at 4.90 is **inside the noise** — the eval cannot
+distinguish them, and per-example judge scores should be treated as noisy, not exact.
+
+### Findings — which model, which grader, what broke
+
+- **Which model wins depends entirely on the grader, so there is no single winner.**
+  `mistral-small-3.1` wins exact match by emitting values in the gold's surface form;
+  `gpt-oss-120b`/`llama-3.1-70b` win the judge by extracting the right substance in a
+  different format. Report both, not one.
+- **Which grader to trust: neither alone — exact match for the floor, the judge for the
+  ceiling, and read the gap.** Exact match is reproducible and cheap but conflates
+  *formatting* with *correctness* (it scored a correct `$20,719` as F1=0.00 against gold
+  `$20,719 million`). The judge forgives formatting and tracks what you actually care
+  about, but it is lenient (4.67–4.90 for everyone, compressing real differences) and
+  noisy at the per-example level. **For this task — where a wrong number is worse than a
+  reformatted one — the judge is closer to the construct, but only after tightening its
+  rubric so it stops giving 4.9/5 to everything.** The exact-match score is best read as a
+  formatting-consistency metric, not a correctness metric.
+- **Construct-validity issues surfaced:** (1) exact match measures string formatting, not
+  extraction correctness — its leaderboard is largely a units/notation convention test;
+  (2) the judge has poor discrimination (score compression) and self-preference risk,
+  mitigated by using a neutral third model as judge; (3) non-determinism means single-run
+  per-example scores are unstable, so only aggregates and gaps wider than the noise floor
+  are trustworthy.
+
 ---
 
 ## Status
@@ -198,12 +249,13 @@ disagreement is the eval's whole point; `analyze.ipynb` quantifies it.
 - [x] `models/` — `navigator.py` (OpenAI-compatible proxy), `claude.py` (Anthropic SDK, dormant)
 - [x] `prompts/` — `extraction.txt`, `judge_rubric.txt`, `pairwise_rubric.txt`
 - [x] `results/` — raw outputs + scores per model
-- [x] `analyze.ipynb` — disagreement analysis
+- [x] `variance_check.py` — run-to-run output variance (2× uncached)
+- [x] `analyze.ipynb` — disagreement analysis (3+ explained cases)
+- [x] Writeup: which model wins, which grader to trust, construct-validity issues found
 
 **Deviations from the original PRD:** the Navigator proxy serves open-weight models only
 (no Claude / GPT-4o / Gemini), so this is an open-model comparison; the judge is an open
 model (`nemotron` / `llama`) rather than Claude Haiku.
-- [ ] Writeup: which model wins, which grader to trust, construct-validity issues found
 
 ---
 
